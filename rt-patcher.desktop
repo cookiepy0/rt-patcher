@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RT Patcher
+GenericName=Patcher de binários x86-64
+Comment=Baixa a exigência de ISA da nota ELF e traduz AVX→SSE quando possível (sem QEMU)
+Exec=rt-patcher --gui %F
+Icon=application-x-executable
+Terminal=false
+Categories=Utility;Development;
+MimeType=application/x-executable;application/x-sharedlib;
+StartupNotify=true

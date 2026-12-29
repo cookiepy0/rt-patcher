@@ -7,14 +7,16 @@ do nível indicado, traduz um subconjunto de instruções AVX VEX.128 para SSE e
 as 12 conversões de extensão SSE4.1 (`pmovsx*`/`pmovzx*`) para sequências SSE2
 quando os operandos são registradores XMM. Também reduz formas SSE4.1 de lane
 zero (`pextrd/q`, `extractps`, `insertps`) e blends com máscara vazia/completa,
-além das quatro formas CRC32C SSE4.2 com operandos GPR (`u8/u16/u32/u64`)
-para código inteiro baseline. As expansões e CRC32C usam uma cave RX e
+além de `pblendvb` e `pmulld` com operandos XMM registradores, e as quatro
+formas CRC32C SSE4.2 com operandos GPR (`u8/u16/u32/u64`) para código inteiro
+baseline. As expansões, blends, multiplicações e CRC32C usam uma cave RX e
 preservam registradores temporários, flags e pilha. Só reduz
 `GNU_PROPERTY_X86_ISA_1_NEEDED` depois de reescanear o resultado. Se uma
 tradução exige uma instrução adicional, usa um `PT_NOTE` de build-id
 reaproveitável. Outras instruções SSE4.1/4.2, formas SSE4.1 com operando de
-memória, CRC32C com operando de memória, VEX.256/YMM, EVEX/AVX-512 e FMA
-continuam sendo recusadas quando incompatíveis com a CPU alvo. O
+memória (inclusive `pblendvb`/`pmulld`), CRC32C com operando de memória,
+VEX.256/YMM, EVEX/AVX-512, FMA e BMI continuam sendo recusadas quando
+incompatíveis com a CPU alvo. O
 `rt-patcher.py` ainda contém o tradutor legado mais amplo; ele não é empacotado
 com o binário Rust.
 

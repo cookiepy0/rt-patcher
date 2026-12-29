@@ -57,6 +57,17 @@ qemu-x86_64 -cpu qemu64 "$scratch/sse41-simple-cpu" > "$scratch/simple-baseline"
 printf 'SSE4.1 lane-zero and full/empty blend translations: %s\n' \
     "$(cat "$scratch/simple-baseline")"
 
+gcc -O2 -msse4.1 -mno-avx -fno-tree-vectorize tests/sse41_register.c \
+    -o "$scratch/sse41-register"
+objdump -d --no-show-raw-insn "$scratch/sse41-register" > "$scratch/register-disassembly"
+grep -qE '[[:space:]]pmulld[[:space:]]' "$scratch/register-disassembly"
+grep -qE '[[:space:]]pblendvb[[:space:]]' "$scratch/register-disassembly"
+qemu-x86_64 -cpu max "$scratch/sse41-register" > "$scratch/register-reference"
+"$patcher" --level 1 -o "$scratch/sse41-register-cpu" "$scratch/sse41-register"
+qemu-x86_64 -cpu qemu64 "$scratch/sse41-register-cpu" > "$scratch/register-baseline"
+cmp "$scratch/register-reference" "$scratch/register-baseline"
+echo 'SSE4.1 PMULLD/PBLENDVB SSE2 translations passed.'
+
 gcc -O2 -msse4.2 -mno-avx -fno-tree-vectorize tests/sse42_crc.c \
     -o "$scratch/sse42-crc"
 objdump -d --no-show-raw-insn "$scratch/sse42-crc" > "$scratch/crc-disassembly"

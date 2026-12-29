@@ -459,7 +459,7 @@ fn emit_xmm_copy(out: &mut Vec<u8>, dest: u8, src: u8) {
     out.extend_from_slice(&[0x0f, 0x28, 0xc0 | ((dest & 7) << 3) | (src & 7)]);
 }
 
-fn emit_stack_xmm(out: &mut Vec<u8>, register: u8, load: bool) {
+fn emit_stack_xmm(out: &mut Vec<u8>, register: u8, displacement: u8, load: bool) {
     out.push(0xf3);
     let rex = 0x40 | (((register >> 3) & 1) << 2);
     if rex != 0x40 {
@@ -470,7 +470,7 @@ fn emit_stack_xmm(out: &mut Vec<u8>, register: u8, load: bool) {
         if load { 0x6f } else { 0x7f },
         0x44 | ((register & 7) << 3),
         0x24,
-        0x00,
+        displacement,
     ]);
 }
 
@@ -496,7 +496,7 @@ fn emit_sse41_extension(dest: u8, src: u8, scratch: u8, signed: bool, from: u8, 
     const STACK_FRAME: i32 = 192;
     let mut code = vec![0x48, 0x8d, 0xa4, 0x24];
     code.extend_from_slice(&(-STACK_FRAME).to_le_bytes());
-    emit_stack_xmm(&mut code, scratch, false);
+    emit_stack_xmm(&mut code, scratch, 0, false);
 
     let source = if src == dest {
         emit_xmm_copy(&mut code, scratch, src);
@@ -541,7 +541,7 @@ fn emit_sse41_extension(dest: u8, src: u8, scratch: u8, signed: bool, from: u8, 
         width *= 2;
     }
 
-    emit_stack_xmm(&mut code, scratch, true);
+    emit_stack_xmm(&mut code, scratch, 0, true);
     code.extend_from_slice(&[0x48, 0x8d, 0xa4, 0x24]);
     code.extend_from_slice(&STACK_FRAME.to_le_bytes());
     code
@@ -592,6 +592,135 @@ fn translate_sse41_extension(
         .find(|register| *register != dest && (src == dest || *register != src))
         .ok_or("não há registrador XMM temporário disponível")?;
     let body = emit_sse41_extension(dest, src, scratch, signed, from, to);
+    Ok(Some(Translation {
+        offset,
+        addr: insn.addr,
+        mnemonic: insn.mnemonic.to_string(),
+        legacy_mnemonic: "SSE2 sequence".to_string(),
+        orig_len,
+        bytes: None,
+        trampoline: Some(Trampoline {
+            dest: None,
+            src1: None,
+            op_bytes: Vec::new(),
+            body: Some(body),
+            rip_target: None,
+            rip_disp_offset: None,
+        }),
+    }))
+}
+
+fn emit_xmm_op_imm(out: &mut Vec<u8>, opcode: u8, dest: u8, src: u8, immediate: u8) {
+    out.push(0x66);
+    let rex = 0x40 | (((dest >> 3) & 1) << 2) | ((src >> 3) & 1);
+    if rex != 0x40 {
+        out.push(rex);
+    }
+    out.extend_from_slice(&[
+        0x0f,
+        opcode,
+        0xc0 | ((dest & 7) << 3) | (src & 7),
+        immediate,
+    ]);
+}
+
+fn emit_psrlq_32(out: &mut Vec<u8>, register: u8) {
+    out.push(0x66);
+    if register >= 8 {
+        out.push(0x41);
+    }
+    out.extend_from_slice(&[0x0f, 0x73, 0xd0 | (register & 7), 32]);
+}
+
+fn translate_sse41_register(
+    data: &[u8],
+    offset: usize,
+    insn: &InsnRef<'_>,
+) -> Result<Option<Translation>, String> {
+    let opcode = match insn.mnemonic {
+        "pblendvb" => 0x10,
+        "pmulld" => 0x40,
+        _ => return Ok(None),
+    };
+    if data.get(offset) != Some(&0x66) {
+        return Err("prefixo obrigatório da instrução SSE4.1 ausente".to_string());
+    }
+    let mut pos = offset + 1;
+    let rex = match data.get(pos).copied() {
+        Some(byte @ 0x40..=0x4f) => {
+            pos += 1;
+            byte
+        }
+        _ => 0x40,
+    };
+    if rex & 0x0a != 0 {
+        return Err("prefixo REX.W/X inesperado em instrução SSE4.1".to_string());
+    }
+    if data.get(pos..pos + 3) != Some(&[0x0f, 0x38, opcode]) {
+        return Err("encoding SSE4.1 não corresponde ao mnemonic".to_string());
+    }
+    let modrm_pos = pos + 3;
+    let modrm = decode_modrm(data, modrm_pos).ok_or("ModRM SSE4.1 truncado")?;
+    if modrm.mode != 3 || modrm.sib.is_some() || modrm.displacement_size != 0 {
+        return Err("tradução SSE4.1 implementada apenas para operandos XMM".to_string());
+    }
+    let orig_len = modrm_pos + modrm.length - offset;
+    if orig_len < 5 || orig_len > 15 {
+        return Err("instrução SSE4.1 não comporta o desvio do trampolim".to_string());
+    }
+    let dest = modrm.reg | (((rex >> 2) & 1) << 3);
+    let src = modrm.rm | ((rex & 1) << 3);
+    let mut body = vec![0x48, 0x8d, 0xa4, 0x24];
+    body.extend_from_slice(&(-192i32).to_le_bytes());
+
+    match insn.mnemonic {
+        "pblendvb" => {
+            let mut scratches =
+                (0..16).filter(|register| *register != 0 && *register != dest && *register != src);
+            let mask = scratches
+                .next()
+                .ok_or("não há registrador XMM temporário para pblendvb")?;
+            let kept = scratches
+                .next()
+                .ok_or("não há segundo registrador XMM temporário para pblendvb")?;
+            emit_stack_xmm(&mut body, mask, 0, false);
+            emit_stack_xmm(&mut body, kept, 16, false);
+            emit_xmm_op(&mut body, 0xef, mask, mask);
+            emit_xmm_op(&mut body, 0x64, mask, 0);
+            emit_xmm_copy(&mut body, kept, mask);
+            emit_xmm_op(&mut body, 0xdf, kept, dest);
+            emit_xmm_copy(&mut body, dest, src);
+            emit_xmm_op(&mut body, 0xdb, dest, mask);
+            emit_xmm_op(&mut body, 0xeb, dest, kept);
+            emit_stack_xmm(&mut body, kept, 16, true);
+            emit_stack_xmm(&mut body, mask, 0, true);
+        }
+        "pmulld" => {
+            let mut scratches = (0..16).filter(|register| *register != dest && *register != src);
+            let even = scratches
+                .next()
+                .ok_or("não há registrador XMM temporário para pmulld")?;
+            let odd = scratches
+                .next()
+                .ok_or("não há segundo registrador XMM temporário para pmulld")?;
+            emit_stack_xmm(&mut body, even, 0, false);
+            emit_stack_xmm(&mut body, odd, 16, false);
+            emit_xmm_copy(&mut body, even, dest);
+            emit_xmm_copy(&mut body, odd, src);
+            emit_xmm_op(&mut body, 0xf4, dest, src);
+            emit_psrlq_32(&mut body, even);
+            emit_psrlq_32(&mut body, odd);
+            emit_xmm_op(&mut body, 0xf4, even, odd);
+            emit_xmm_op_imm(&mut body, 0x70, dest, dest, 0x88);
+            emit_xmm_op_imm(&mut body, 0x70, even, even, 0x88);
+            emit_xmm_op(&mut body, 0x62, dest, even);
+            emit_stack_xmm(&mut body, odd, 16, true);
+            emit_stack_xmm(&mut body, even, 0, true);
+        }
+        _ => unreachable!(),
+    }
+    body.extend_from_slice(&[0x48, 0x8d, 0xa4, 0x24]);
+    body.extend_from_slice(&192i32.to_le_bytes());
     Ok(Some(Translation {
         offset,
         addr: insn.addr,
@@ -950,6 +1079,7 @@ pub fn plan_one(
     let plan = match translate_vex128(data, offset, insn)? {
         Some(plan) => Some(plan),
         None => translate_sse41_extension(data, offset, insn)?
+            .or(translate_sse41_register(data, offset, insn)?)
             .or(translate_sse41_simple(data, offset, insn)?)
             .or(translate_sse42_crc32(data, offset, insn)?),
     };

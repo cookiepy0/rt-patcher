@@ -12,3 +12,6 @@ path = "src/main.rs"
 [profile.release]
 opt-level = 3
 lto = true
+
+[dependencies]
+iced-x86 = { version = "=1.22.0", default-features = false, features = ["decoder", "instr_info", "std"] }

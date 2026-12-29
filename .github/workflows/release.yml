@@ -20,19 +20,11 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Testes (programas AVX2)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc binutils
-          ./tests/build.sh
-          ./tests/run_tests.sh || true
-        continue-on-error: true
-
       - name: Empacotar
         run: |
           strip target/release/rt-patcher || true
           cp target/release/rt-patcher rt-patcher-linux-x86_64
-          tar czf rt-patcher-linux-x86_64.tar.gz rt-patcher-linux-x86_64 README.md rt-patcher.py legacy/README.md
+          tar czf rt-patcher-linux-x86_64.tar.gz rt-patcher-linux-x86_64 README.md
           sha256sum rt-patcher-linux-x86_64 > rt-patcher-linux-x86_64.sha256
 
       - uses: actions/upload-artifact@v4
@@ -54,8 +46,8 @@ jobs:
           body: |
             Binário `rt-patcher` em Rust para Linux x86-64.
 
-            - `rt-patcher-linux-x86_64`: executável (sem dependências; usa `objdump` do binutils no scan).
-            - `rt-patcher-linux-x86_64.tar.gz`: binário + README + o Python original.
+            - `rt-patcher-linux-x86_64`: executável standalone com decoder x86 embutido.
+            - `rt-patcher-linux-x86_64.tar.gz`: binário + README.
             - `.sha256`: soma de verificação.
 
             Uso: `./rt-patcher-linux-x86_64 <binario>`

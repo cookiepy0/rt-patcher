@@ -53,6 +53,16 @@ pub fn cpu_flags() -> HashSet<String> {
     flags
 }
 
+pub fn supported_flags() -> HashSet<String> {
+    if let Some(level) = forced_level() {
+        return (1..=level)
+            .flat_map(level_flags)
+            .map(|flag| (*flag).to_string())
+            .collect();
+    }
+    cpu_flags()
+}
+
 pub fn host_isa_level_with(flags: &HashSet<String>) -> u8 {
     let mut level = 0u8;
     for lvl in 1..=4u8 {
@@ -77,11 +87,5 @@ pub fn host_isa_level() -> u8 {
 }
 
 pub fn host_has(flag: &str) -> bool {
-    if let Some(level) = forced_level() {
-        return match flag {
-            "sse4_1" | "ssse3" | "popcnt" => level >= 2,
-            _ => level >= 3,
-        };
-    }
-    cpu_flags().contains(flag)
+    supported_flags().contains(flag)
 }

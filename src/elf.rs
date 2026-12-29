@@ -55,8 +55,9 @@ impl ElfInfo {
 
     pub fn vaddr_to_offset(&self, addr: u64) -> Option<usize> {
         for s in &self.sections {
-            if s.addr != 0 && (s.flags & 0x4) != 0 && s.addr <= addr && addr < s.addr + s.size {
-                return Some((s.offset + (addr - s.addr)) as usize);
+            let end = s.addr.checked_add(s.size)?;
+            if s.addr != 0 && (s.flags & 0x4) != 0 && s.addr <= addr && addr < end {
+                return usize::try_from(s.offset.checked_add(addr - s.addr)?).ok();
             }
         }
         None
@@ -64,8 +65,9 @@ impl ElfInfo {
 
     pub fn offset_to_vaddr(&self, off: u64) -> Option<u64> {
         for s in &self.sections {
-            if s.addr != 0 && s.offset <= off && off < s.offset + s.size {
-                return Some(s.addr + (off - s.offset));
+            let end = s.offset.checked_add(s.size)?;
+            if s.addr != 0 && s.offset <= off && off < end {
+                return s.addr.checked_add(off - s.offset);
             }
         }
         None
@@ -74,16 +76,32 @@ impl ElfInfo {
 
 fn parse_notes(data: &[u8], start: usize, end: usize, props: &mut Vec<Prop>) {
     let mut pos = start;
-    while pos + 12 <= end {
+    let end = end.min(data.len());
+    while pos
+        .checked_add(12)
+        .is_some_and(|header_end| header_end <= end)
+    {
         let namesz = rd32(data, pos).unwrap_or(0) as usize;
         let descsz = rd32(data, pos + 4).unwrap_or(0) as usize;
         let ntype = rd32(data, pos + 8).unwrap_or(0);
-        let desc_start = pos + 12 + align(namesz, 4);
-        let desc_end = desc_start + descsz;
-        if desc_end > end || namesz == 0 {
+        let Some(name_start) = pos.checked_add(12) else {
+            break;
+        };
+        let Some(name_end) = name_start.checked_add(namesz) else {
+            break;
+        };
+        let Some(desc_start) = name_start.checked_add(align(namesz, 4)) else {
+            break;
+        };
+        let Some(desc_end) = desc_start.checked_add(descsz) else {
+            break;
+        };
+        if desc_end > end || name_end > end || namesz == 0 {
             break;
         }
-        let name = &data[pos + 12..pos + 12 + namesz];
+        let Some(name) = data.get(name_start..name_end) else {
+            break;
+        };
         let name = name
             .iter()
             .copied()
@@ -91,12 +109,27 @@ fn parse_notes(data: &[u8], start: usize, end: usize, props: &mut Vec<Prop>) {
             .collect::<Vec<u8>>();
         if ntype == 5 && name == b"GNU" {
             let mut p = desc_start;
-            while p + 8 <= desc_end {
+            while p
+                .checked_add(8)
+                .is_some_and(|header_end| header_end <= desc_end)
+            {
                 let pr_type = rd32(data, p).unwrap_or(0);
                 let pr_datasz = rd32(data, p + 4).unwrap_or(0) as usize;
-                let data_off = p + 8;
+                let Some(data_off) = p.checked_add(8) else {
+                    break;
+                };
+                let Some(payload_end) = data_off.checked_add(pr_datasz) else {
+                    break;
+                };
+                if payload_end > desc_end {
+                    break;
+                }
                 let mut value = None;
-                if pr_datasz >= 4 && data_off + 4 <= data.len() {
+                if pr_datasz >= 4
+                    && data_off
+                        .checked_add(4)
+                        .is_some_and(|value_end| value_end <= desc_end)
+                {
                     value = rd32(data, data_off);
                 }
                 props.push(Prop {
@@ -105,10 +138,22 @@ fn parse_notes(data: &[u8], start: usize, end: usize, props: &mut Vec<Prop>) {
                     data_offset: data_off,
                     value,
                 });
-                p = data_off + align(pr_datasz, 8);
+                let Some(next) = data_off.checked_add(align(pr_datasz, 8)) else {
+                    break;
+                };
+                if next <= p || next > desc_end {
+                    break;
+                }
+                p = next;
             }
         }
-        pos = desc_start + align(descsz, 8);
+        let Some(next) = desc_start.checked_add(align(descsz, 8)) else {
+            break;
+        };
+        if next <= pos {
+            break;
+        }
+        pos = next;
     }
 }
 
@@ -141,10 +186,21 @@ pub fn parse_elf(data: &[u8], path: &str) -> Result<ElfInfo, String> {
 
     let mut segments: Vec<Segment> = Vec::new();
     if e_phoff != 0 && e_phnum != 0 && e_phentsize >= 56 {
+        let Ok(phoff) = usize::try_from(e_phoff) else {
+            return Err(format!("tabela de segmentos ELF inválida: {path}"));
+        };
         for i in 0..e_phnum as usize {
-            let off = e_phoff as usize + i * e_phentsize as usize;
-            if off + 56 > data.len() {
-                break;
+            let Some(off) = i
+                .checked_mul(e_phentsize as usize)
+                .and_then(|delta| phoff.checked_add(delta))
+            else {
+                return Err(format!("tabela de segmentos ELF inválida: {path}"));
+            };
+            if !off
+                .checked_add(56)
+                .is_some_and(|header_end| header_end <= data.len())
+            {
+                return Err(format!("tabela de segmentos ELF truncada: {path}"));
             }
             segments.push(Segment {
                 index: i,
@@ -164,8 +220,15 @@ pub fn parse_elf(data: &[u8], path: &str) -> Result<ElfInfo, String> {
     let mut note_sections: Vec<(usize, usize)> = Vec::new();
 
     let section_header = |i: usize| -> Option<(u64, u64, u32, u64, u64)> {
-        let off = e_shoff as usize + i * e_shentsize as usize;
-        if e_shentsize < 64 || off + 64 > data.len() {
+        let base = usize::try_from(e_shoff).ok()?;
+        let off = i
+            .checked_mul(e_shentsize as usize)
+            .and_then(|delta| base.checked_add(delta))?;
+        if e_shentsize < 64
+            || !off
+                .checked_add(64)
+                .is_some_and(|header_end| header_end <= data.len())
+        {
             return None;
         }
         Some((
@@ -179,11 +242,20 @@ pub fn parse_elf(data: &[u8], path: &str) -> Result<ElfInfo, String> {
 
     if e_shoff != 0 && e_shnum != 0 && e_shstrndx < e_shnum {
         if let Some((str_off, str_size, _, _, _)) = section_header(e_shstrndx as usize) {
-            let strtab = data
-                .get(str_off as usize..(str_off + str_size) as usize)
+            let strtab = usize::try_from(str_off)
+                .ok()
+                .zip(usize::try_from(str_size).ok())
+                .and_then(|(start, size)| start.checked_add(size).map(|end| start..end))
+                .and_then(|range| data.get(range))
                 .unwrap_or(&[]);
             for i in 0..e_shnum as usize {
-                let name_off = rd32(data, e_shoff as usize + i * e_shentsize as usize)
+                let name_off = usize::try_from(e_shoff)
+                    .ok()
+                    .and_then(|base| {
+                        i.checked_mul(e_shentsize as usize)
+                            .and_then(|delta| base.checked_add(delta))
+                    })
+                    .and_then(|off| rd32(data, off))
                     .unwrap_or(0) as usize;
                 let sname = if name_off < strtab.len() {
                     let end = strtab[name_off..]
@@ -205,7 +277,13 @@ pub fn parse_elf(data: &[u8], path: &str) -> Result<ElfInfo, String> {
                         flags: s_flags,
                     });
                     if sname == ".note.gnu.property" {
-                        note_sections.push((s_off as usize, (s_off + s_size) as usize));
+                        if let Some(end) = s_off.checked_add(s_size) {
+                            if let (Ok(start), Ok(end)) =
+                                (usize::try_from(s_off), usize::try_from(end))
+                            {
+                                note_sections.push((start, end));
+                            }
+                        }
                     }
                 }
             }
@@ -218,12 +296,13 @@ pub fn parse_elf(data: &[u8], path: &str) -> Result<ElfInfo, String> {
     } else if e_phoff != 0 && e_phnum != 0 {
         for seg in &segments {
             if seg.ptype == 4 {
-                parse_notes(
-                    data,
-                    seg.offset as usize,
-                    (seg.offset + seg.filesz) as usize,
-                    &mut props,
-                );
+                if let Some(end) = seg.offset.checked_add(seg.filesz) {
+                    if let (Ok(start), Ok(end)) =
+                        (usize::try_from(seg.offset), usize::try_from(end))
+                    {
+                        parse_notes(data, start, end, &mut props);
+                    }
+                }
             }
         }
     }
@@ -240,4 +319,23 @@ pub fn parse_elf(data: &[u8], path: &str) -> Result<ElfInfo, String> {
         segments,
         isa_needed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_elf;
+
+    #[test]
+    fn malformed_segment_offsets_are_rejected_without_panicking() {
+        let mut data = vec![0u8; 64];
+        data[..4].copy_from_slice(b"\x7fELF");
+        data[4] = 2;
+        data[5] = 1;
+        data[18..20].copy_from_slice(&62u16.to_le_bytes());
+        data[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        data[54..56].copy_from_slice(&56u16.to_le_bytes());
+        data[56..58].copy_from_slice(&1u16.to_le_bytes());
+
+        assert!(parse_elf(&data, "malformed").is_err());
+    }
 }

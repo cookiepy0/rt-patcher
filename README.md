@@ -1,8 +1,27 @@
 # RT Patcher
 
-Faz binários x86-64 compilados para `x86-64-v2/v3/v4` rodarem numa CPU
-mais simples **sem QEMU** — por exemplo o `rt-v13` (RT Lab) num Pentium
-Dual-Core E5300 (nível baseline, só até SSSE3).
+## Status da versão Rust
+
+O executável Rust atualmente faz inspeção ELF x86-64, detecta instruções acima
+do nível indicado, traduz um subconjunto de instruções AVX VEX.128 para SSE e
+as 12 conversões de extensão SSE4.1 (`pmovsx*`/`pmovzx*`) para sequências SSE2
+quando os operandos são registradores XMM. Também reduz formas SSE4.1 de lane
+zero (`pextrd/q`, `extractps`, `insertps`) e blends com máscara vazia/completa,
+além das quatro formas CRC32C SSE4.2 com operandos GPR (`u8/u16/u32/u64`)
+para código inteiro baseline. As expansões e CRC32C usam uma cave RX e
+preservam registradores temporários, flags e pilha. Só reduz
+`GNU_PROPERTY_X86_ISA_1_NEEDED` depois de reescanear o resultado. Se uma
+tradução exige uma instrução adicional, usa um `PT_NOTE` de build-id
+reaproveitável. Outras instruções SSE4.1/4.2, formas SSE4.1 com operando de
+memória, CRC32C com operando de memória, VEX.256/YMM, EVEX/AVX-512 e FMA
+continuam sendo recusadas quando incompatíveis com a CPU alvo. O
+`rt-patcher.py` ainda contém o tradutor legado mais amplo; ele não é empacotado
+com o binário Rust.
+
+A implementação Python legada foi criada para ajudar binários x86-64
+compilados para `x86-64-v2/v3/v4` a rodarem numa CPU mais simples **sem QEMU**.
+O executável Rust ainda não substitui toda essa funcionalidade; seu escopo
+atual está descrito acima.
 
 ## Por quê
 
@@ -11,12 +30,13 @@ Esses binários trazem na nota ELF `.note.gnu.property` a exigência
 `CPU ISA level is lower than required`, mesmo quando o código gerado
 não usa nenhuma instrução v2/v3 de verdade.
 
-## O que ele faz
+## O que a implementação Python legada faz
 
 1. Lê a nota do ELF e o nível de ISA exigido.
 2. Detecta o nível da sua CPU (`/proc/cpuinfo`).
-3. Escaneia o código com `objdump` atrás de instruções que a sua CPU
-   não tem (AVX/AVX-512/SSE4.1/POPCNT/BMI/FMA/AES/...).
+3. Escaneia o código atrás de instruções que a sua CPU não tem. O CLI Rust usa
+   o decoder formal iced-x86 e seus metadados CPUID; o Python legado usa
+   `objdump`.
 4. **Traduz** as instruções VEX (AVX) de 128 bits que têm equivalente
    legado SSE no mesmo espaço — `vmovsd→movsd`, `vaddps→addps`,
    `vmulps→mulps`, `vpxor→pxor`, `vcvtss2sd→cvtss2sd`,
@@ -36,15 +56,17 @@ não usa nenhuma instrução v2/v3 de verdade.
 
 ### Janela (app)
 
+A GUI existe apenas na versão Python legada.
+
 ```bash
-rt-patcher --gui                 # ou pelo menu de apps: "RT Patcher"
-rt-patcher --gui ~/Downloads/rt-v14
+python3 rt-patcher.py --gui                 # versão Python legada
+python3 rt-patcher.py --gui ~/Downloads/rt-v14
 ```
 
 Também dá para abrir pelo gerenciador de arquivos: botão direito no
 binário → *Abrir com* → **RT Patcher**.
 
-### Terminal
+### Terminal (CLI Rust)
 
 ```bash
 rt-patcher ~/Downloads/rt-v14            # cria rt-v14-cpu
@@ -58,24 +80,33 @@ Vários arquivos de uma vez também funcionam. Códigos de saída:
 `0` ok/compatível/patcheado, `2` bloqueado por instruções
 incompatíveis, `1` outro erro.
 
+O CLI Rust aceita `--level 0..4` (também `RT_PATCHER_LEVEL`) para simular
+uma CPU em testes. `--no-scan` não é seguro para binários que declaram um nível
+acima do alvo; o programa recusa reduzir a nota nesse caso, a menos que seja
+passado `--force`.
+
 ## Requisitos
 
-- Python 3
-- `objdump` (pacote `binutils`) para o scan de segurança
-- GTK4 e PyGObject opcionais, apenas para a interface gráfica
+### Executável Rust
 
-O código pode ser executado diretamente com `python rt-patcher.py`. Para
-instalação no PATH, crie um link simbólico chamado `rt-patcher` apontando
-para `rt-patcher.py` em um diretório presente no seu PATH.
+- Rust estável para compilar.
+- Nenhuma dependência externa para o scan: o decoder iced-x86 é embutido.
+
+### Implementação legada Python
+
+Requer Python 3 e `objdump`; GTK4/PyGObject são opcionais para a GUI. Pode ser
+executada diretamente com `python rt-patcher.py`.
 
 ## Limitações
 
 - Apenas ELF 64 bits little-endian x86-64 (a nota citada é desse formato).
-- O scan é heurística por mnemônica do `objdump` — não é um verificador
-  formal. Binários com instruções realmente incompatíveis precisam ser
-  recompilados com `-march=x86-64` (baseline) ou `-march=x86-64-v2`
-  conforme a CPU alvo.
-## v2.0: tradução com trampolins (cave RX + sombras no BSS)
+- O scan Rust decodifica instruções com iced-x86 e consulta metadados CPUID,
+  mas faz varredura linear das seções executáveis e da cave adicionada pelo
+  patcher; não é uma análise completa de fluxo de controle. Um binário com
+  instruções incompatíveis sem tradução segura é recusado.
+- O ELF inteiro permanece em memória durante o patch/verificação; o scan não
+  cria saída textual intermediária nem invoca processos externos.
+## Python legado v2.0: AVX/AVX2 com trampolins e sombras YMM
 
 Quando alguma instrução VEX/AVX não cabe no mesmo espaço do original, o
 patcher entra em **modo trampolim**: cria uma cave executável (RX) no fim

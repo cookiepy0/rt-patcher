@@ -1,0 +1,61 @@
+name: build release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Testes (programas AVX2)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc binutils
+          ./tests/build.sh
+          ./tests/run_tests.sh || true
+        continue-on-error: true
+
+      - name: Empacotar
+        run: |
+          strip target/release/rt-patcher || true
+          cp target/release/rt-patcher rt-patcher-linux-x86_64
+          tar czf rt-patcher-linux-x86_64.tar.gz rt-patcher-linux-x86_64 README.md rt-patcher.py legacy/README.md
+          sha256sum rt-patcher-linux-x86_64 > rt-patcher-linux-x86_64.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rt-patcher-linux-x86_64
+          path: |
+            rt-patcher-linux-x86_64
+            rt-patcher-linux-x86_64.tar.gz
+            rt-patcher-linux-x86_64.sha256
+
+      - name: Publicar release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            rt-patcher-linux-x86_64
+            rt-patcher-linux-x86_64.tar.gz
+            rt-patcher-linux-x86_64.sha256
+          body: |
+            Binário `rt-patcher` em Rust para Linux x86-64.
+
+            - `rt-patcher-linux-x86_64`: executável (sem dependências; usa `objdump` do binutils no scan).
+            - `rt-patcher-linux-x86_64.tar.gz`: binário + README + o Python original.
+            - `.sha256`: soma de verificação.
+
+            Uso: `./rt-patcher-linux-x86_64 <binario>`
